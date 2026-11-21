@@ -53,6 +53,13 @@ namespace AudioDeviceSwitcher
         private bool _isMasterDragging = false;
         private bool _isFlyoutOpen = false;
         private bool _isClosed = false;
+        private bool _allowClose = false;
+        private IntPtr _hWnd;
+        private AppWindow? _appWindow;
+        private Storyboard? _entranceStoryboard;
+
+        public bool IsMixerVisible { get; private set; }
+        public event Action? MixerHidden;
 
         [DllImport("dwmapi.dll", CharSet = CharSet.Unicode)]
         private static extern int DwmSetWindowAttribute(
@@ -78,6 +85,9 @@ namespace AudioDeviceSwitcher
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         private delegate IntPtr SUBCLASSPROC(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
@@ -143,10 +153,7 @@ namespace AudioDeviceSwitcher
             MasterVolumeSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(MasterVolumeSlider_PointerReleased), true);
             MasterVolumeSlider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(MasterVolumeSlider_PointerCaptureLost), true);
 
-            RootGrid.Loaded += (s, e) => ResizeWindowToFitContent();
             RootGrid.ActualThemeChanged += (s, e) => RefreshThemeVisuals();
-
-            ReloadDevices();
 
             MasterVolumeSlider.ValueChanged += MasterVolumeSlider_ValueChanged;
             DeviceSwitcherFlyout.Opened += (s, e) => _isFlyoutOpen = true;
@@ -155,8 +162,82 @@ namespace AudioDeviceSwitcher
             Activated += MixerWindow_Activated;
             Closed += MixerWindow_Closed;
 
-            StartLiveTimer();
+            _liveTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(90)
+            };
+            _liveTimer.Tick += LiveTimer_Tick;
+
+            // Keep pre-warmed window hidden until explicitly shown
+            _appWindow?.Hide();
+            IsMixerVisible = false;
+            _isUpdatingUi = false;
+        }
+
+        public void ShowMixer()
+        {
+            if (_isClosed) return;
+
+            ApplyTheme(_settings?.Theme ?? "System");
+            PositionNearTray(_appWindow!, _hWnd, GetCurrentDesiredHeightDips());
+
+            IsMixerVisible = true;
+            _appWindow?.Show();
+            Activate();
+            try { SetForegroundWindow(_hWnd); } catch { }
+
             PlayEntranceAnimation();
+            _liveTimer?.Start();
+
+            // Refresh devices & sessions right after the window is on screen so opening is instantaneous
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isClosed && IsMixerVisible)
+                {
+                    ReloadDevices();
+                }
+            });
+        }
+
+        public void HideMixer()
+        {
+            if (_isClosed || !IsMixerVisible) return;
+
+            IsMixerVisible = false;
+            _isMasterDragging = false;
+            _liveTimer?.Stop();
+            if (_isFlyoutOpen)
+            {
+                try { DeviceSwitcherFlyout.Hide(); } catch { }
+                _isFlyoutOpen = false;
+            }
+
+            _appWindow?.Hide();
+            MixerHidden?.Invoke();
+        }
+
+        public void ForceClose()
+        {
+            if (_isClosed) return;
+            _allowClose = true;
+            IsMixerVisible = false;
+            _liveTimer?.Stop();
+            Close();
+        }
+
+        public void ApplyTheme(string theme)
+        {
+            if (_isClosed) return;
+            if (Content is FrameworkElement root)
+            {
+                root.RequestedTheme = theme switch
+                {
+                    "Light" => ElementTheme.Light,
+                    "Dark" => ElementTheme.Dark,
+                    _ => ElementTheme.Default
+                };
+            }
+            ApplyDwmThemeAttributes();
         }
 
         private string GetActiveThemeKey()
@@ -259,17 +340,18 @@ namespace AudioDeviceSwitcher
         {
             try
             {
-                FlyoutBorder.Opacity = 0;
-                FlyoutTranslate.Y = 10;
+                _entranceStoryboard?.Stop();
+                FlyoutBorder.Opacity = 0.35;
+                FlyoutTranslate.Y = 6;
 
                 var sb = new Storyboard();
                 var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 
                 var fadeIn = new DoubleAnimation
                 {
-                    From = 0.0,
+                    From = 0.35,
                     To = 1.0,
-                    Duration = TimeSpan.FromMilliseconds(160),
+                    Duration = TimeSpan.FromMilliseconds(85),
                     EasingFunction = ease
                 };
                 Storyboard.SetTarget(fadeIn, FlyoutBorder);
@@ -277,9 +359,9 @@ namespace AudioDeviceSwitcher
 
                 var slideUp = new DoubleAnimation
                 {
-                    From = 10.0,
+                    From = 6.0,
                     To = 0.0,
-                    Duration = TimeSpan.FromMilliseconds(180),
+                    Duration = TimeSpan.FromMilliseconds(95),
                     EasingFunction = ease
                 };
                 Storyboard.SetTarget(slideUp, FlyoutTranslate);
@@ -287,6 +369,7 @@ namespace AudioDeviceSwitcher
 
                 sb.Children.Add(fadeIn);
                 sb.Children.Add(slideUp);
+                _entranceStoryboard = sb;
                 sb.Begin();
             }
             catch
@@ -294,16 +377,6 @@ namespace AudioDeviceSwitcher
                 FlyoutBorder.Opacity = 1;
                 FlyoutTranslate.Y = 0;
             }
-        }
-
-        private void StartLiveTimer()
-        {
-            _liveTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(90)
-            };
-            _liveTimer.Tick += LiveTimer_Tick;
-            _liveTimer.Start();
         }
 
         private void LiveTimer_Tick(object? sender, object e)
@@ -396,11 +469,11 @@ namespace AudioDeviceSwitcher
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
-                if (!_isFlyoutOpen)
+                if (IsMixerVisible && !_isFlyoutOpen)
                 {
                     DispatcherQueue.TryEnqueue(() =>
                     {
-                        if (!_isClosed) Close();
+                        if (!_isClosed && IsMixerVisible && !_isFlyoutOpen) HideMixer();
                     });
                 }
             }
@@ -411,7 +484,7 @@ namespace AudioDeviceSwitcher
             if (e.Key == VirtualKey.Escape)
             {
                 e.Handled = true;
-                Close();
+                HideMixer();
             }
             else if (e.Key == VirtualKey.F5)
             {
@@ -422,13 +495,13 @@ namespace AudioDeviceSwitcher
 
         private void ConfigureWindow()
         {
-            var hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var windowId = Win32Interop.GetWindowIdFromWindow(hWnd);
-            var appWindow = AppWindow.GetFromWindowId(windowId);
+            _hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            var windowId = Win32Interop.GetWindowIdFromWindow(_hWnd);
+            _appWindow = AppWindow.GetFromWindowId(windowId);
 
-            if (appWindow != null)
+            if (_appWindow != null)
             {
-                if (appWindow.Presenter is OverlappedPresenter presenter)
+                if (_appWindow.Presenter is OverlappedPresenter presenter)
                 {
                     presenter.IsAlwaysOnTop = true;
                     presenter.IsResizable = false;
@@ -437,16 +510,24 @@ namespace AudioDeviceSwitcher
                     presenter.SetBorderAndTitleBar(false, false);
                 }
 
-                try { appWindow.IsShownInSwitchers = false; } catch { }
-                PositionNearTray(appWindow, hWnd);
+                try { _appWindow.IsShownInSwitchers = false; } catch { }
+                _appWindow.Closing += (s, e) =>
+                {
+                    if (!_allowClose)
+                    {
+                        e.Cancel = true;
+                        HideMixer();
+                    }
+                };
+                PositionNearTray(_appWindow, _hWnd);
             }
 
             // Strip WS_DLGFRAME / WS_BORDER / WS_THICKFRAME to kill WASDK 1.6 white border regression
             try
             {
-                int style = GetWindowLong(hWnd, GWL_STYLE);
-                SetWindowLong(hWnd, GWL_STYLE, style & ~(WS_DLGFRAME | WS_BORDER | WS_THICKFRAME | WS_CAPTION));
-                SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                int style = GetWindowLong(_hWnd, GWL_STYLE);
+                SetWindowLong(_hWnd, GWL_STYLE, style & ~(WS_DLGFRAME | WS_BORDER | WS_THICKFRAME | WS_CAPTION));
+                SetWindowPos(_hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             }
             catch { }
 
@@ -466,7 +547,7 @@ namespace AudioDeviceSwitcher
             try
             {
                 _subclassProc = MixerSubclassProc;
-                SetWindowSubclass(hWnd, _subclassProc, new UIntPtr(2001), UIntPtr.Zero);
+                SetWindowSubclass(_hWnd, _subclassProc, new UIntPtr(2001), UIntPtr.Zero);
             }
             catch (Exception ex)
             {
@@ -509,11 +590,11 @@ namespace AudioDeviceSwitcher
             if (uMsg == WM_ACTIVATE)
             {
                 int wa = (int)(wParam.ToInt64() & 0xFFFF);
-                if (wa == WA_INACTIVE && !_isFlyoutOpen)
+                if (wa == WA_INACTIVE && IsMixerVisible && !_isFlyoutOpen)
                 {
                     DispatcherQueue.TryEnqueue(() =>
                     {
-                        if (!_isClosed) Close();
+                        if (!_isClosed && IsMixerVisible && !_isFlyoutOpen) HideMixer();
                     });
                 }
             }
@@ -533,15 +614,8 @@ namespace AudioDeviceSwitcher
             catch { }
         }
 
-        private void ResizeWindowToFitContent()
+        private int GetCurrentDesiredHeightDips()
         {
-            if (_isClosed) return;
-
-            var hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var windowId = Win32Interop.GetWindowIdFromWindow(hWnd);
-            var appWindow = AppWindow.GetFromWindowId(windowId);
-            if (appWindow == null) return;
-
             RootGrid.UpdateLayout();
             RootGrid.Measure(new Size(MixerWidthDips, double.PositiveInfinity));
             double measuredHeight = RootGrid.DesiredSize.Height;
@@ -559,8 +633,13 @@ namespace AudioDeviceSwitcher
                     : 230 + (appCount * 58) + ((appCount - 1) * 4) + 6;
             }
 
-            desiredDips = Math.Clamp(desiredDips, 260, 640);
-            PositionNearTray(appWindow, hWnd, desiredDips);
+            return Math.Clamp(desiredDips, 260, 640);
+        }
+
+        private void ResizeWindowToFitContent()
+        {
+            if (_isClosed || _appWindow == null) return;
+            PositionNearTray(_appWindow, _hWnd, GetCurrentDesiredHeightDips());
         }
 
         private void PositionNearTray(AppWindow appWindow, IntPtr hWnd, int? desiredHeightDips = null)
@@ -1224,13 +1303,13 @@ namespace AudioDeviceSwitcher
 
         private void SettingsButton_Click(object sender, RoutedEventArgs e)
         {
-            Close();
+            HideMixer();
             App.CurrentApp.ShowSettingsWindow();
         }
 
         private void CloseButton_Click(object sender, RoutedEventArgs e)
         {
-            Close();
+            HideMixer();
         }
 
         private void RefreshButton_Click(object sender, RoutedEventArgs e)
@@ -1240,7 +1319,7 @@ namespace AudioDeviceSwitcher
 
         private void MoreSettingsButton_Click(object sender, RoutedEventArgs e)
         {
-            Close();
+            HideMixer();
             try
             {
                 Process.Start(new ProcessStartInfo("ms-settings:apps-volume") { UseShellExecute = true });

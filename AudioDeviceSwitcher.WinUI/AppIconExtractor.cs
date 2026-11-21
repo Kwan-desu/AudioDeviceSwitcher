@@ -104,11 +104,27 @@ namespace AudioDeviceSwitcher
 
         private static readonly Guid IID_IShellItemImageFactory = new("BCC18B79-BA16-442F-80C4-8A59C30C463B");
 
-        public static ImageSource? GetAppIcon(string? aumid, string? exePath, string? iconPath)
+        public static string GetCacheKey(string? aumid, string? exePath, string? iconPath)
         {
-            string cacheKey = !string.IsNullOrWhiteSpace(aumid)
+            return !string.IsNullOrWhiteSpace(aumid)
                 ? $"aumid:{aumid}"
                 : (!string.IsNullOrWhiteSpace(exePath) ? $"exe:{exePath}" : $"icon:{iconPath}");
+        }
+
+        public static bool TryGetCachedIcon(string? aumid, string? exePath, string? iconPath, out ImageSource? icon)
+        {
+            string cacheKey = GetCacheKey(aumid, exePath, iconPath);
+            if (string.IsNullOrWhiteSpace(cacheKey) || cacheKey.EndsWith(":", StringComparison.Ordinal))
+            {
+                icon = null;
+                return false;
+            }
+            return _iconCache.TryGetValue(cacheKey, out icon);
+        }
+
+        public static ImageSource? GetAppIcon(string? aumid, string? exePath, string? iconPath)
+        {
+            string cacheKey = GetCacheKey(aumid, exePath, iconPath);
 
             if (string.IsNullOrWhiteSpace(cacheKey) || cacheKey.EndsWith(":", StringComparison.Ordinal))
                 return null;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -230,11 +231,12 @@ namespace AudioDeviceSwitcher
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern uint QueryDosDevice(string lpDeviceName, StringBuilder lpTargetPath, int ucchMax);
 
-        private static string ResolveNtPath(string ntPath)
-        {
-            if (string.IsNullOrEmpty(ntPath)) return ntPath;
-            if (!ntPath.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)) return ntPath;
+        private static readonly ConcurrentDictionary<string, string> _fileDescCache = new(StringComparer.OrdinalIgnoreCase);
+        private static (string DevicePath, string DriveLetter)[]? _driveMapCache;
 
+        private static (string DevicePath, string DriveLetter)[] BuildDriveMap()
+        {
+            var list = new List<(string, string)>();
             try
             {
                 foreach (var drive in DriveInfo.GetDrives())
@@ -245,18 +247,59 @@ namespace AudioDeviceSwitcher
                         var sb = new StringBuilder(512);
                         if (QueryDosDevice(driveLetter, sb, sb.Capacity) > 0)
                         {
-                            string devicePath = sb.ToString();
-                            if (ntPath.StartsWith(devicePath, StringComparison.OrdinalIgnoreCase))
-                            {
-                                return driveLetter + ntPath.Substring(devicePath.Length);
-                            }
+                            list.Add((sb.ToString(), driveLetter));
                         }
                     }
                     catch { }
                 }
             }
             catch { }
+            return list.ToArray();
+        }
+
+        private static string ResolveNtPath(string ntPath)
+        {
+            if (string.IsNullOrEmpty(ntPath)) return ntPath;
+            if (!ntPath.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)) return ntPath;
+
+            var map = _driveMapCache ??= BuildDriveMap();
+            foreach (var (devicePath, driveLetter) in map)
+            {
+                if (ntPath.StartsWith(devicePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return driveLetter + ntPath.Substring(devicePath.Length);
+                }
+            }
+
+            // Refresh cache once in case a removable drive was mounted
+            map = BuildDriveMap();
+            _driveMapCache = map;
+            foreach (var (devicePath, driveLetter) in map)
+            {
+                if (ntPath.StartsWith(devicePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return driveLetter + ntPath.Substring(devicePath.Length);
+                }
+            }
+
             return ntPath;
+        }
+
+        private static string GetCachedFileDescription(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return "";
+            return _fileDescCache.GetOrAdd(exePath, path =>
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        return FileVersionInfo.GetVersionInfo(path).FileDescription ?? "";
+                    }
+                }
+                catch { }
+                return "";
+            });
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -428,14 +471,23 @@ namespace AudioDeviceSwitcher
                             }
                         }
 
-                        // 3. Fallback to Process ID via QueryFullProcessImageName or Process.GetProcessById
-                        if (pid > 0)
+                        // 3. Fallback to Process ID via lightweight QueryFullProcessImageName and cached FileVersionInfo
+                        if (pid > 0 && string.IsNullOrEmpty(exePath))
                         {
-                            if (string.IsNullOrEmpty(exePath))
-                            {
-                                exePath = GetProcessPath(pid);
-                            }
+                            exePath = GetProcessPath(pid);
+                        }
 
+                        if (string.IsNullOrWhiteSpace(appName) && !string.IsNullOrEmpty(exePath))
+                        {
+                            string desc = GetCachedFileDescription(exePath);
+                            if (!string.IsNullOrWhiteSpace(desc))
+                            {
+                                appName = desc;
+                            }
+                        }
+
+                        if (pid > 0 && (string.IsNullOrEmpty(exePath) || string.IsNullOrWhiteSpace(appName)))
+                        {
                             try
                             {
                                 using var p = Process.GetProcessById((int)pid);
@@ -446,15 +498,8 @@ namespace AudioDeviceSwitcher
 
                                 if (string.IsNullOrWhiteSpace(appName))
                                 {
-                                    try
-                                    {
-                                        string desc = p.MainModule?.FileVersionInfo.FileDescription ?? "";
-                                        appName = !string.IsNullOrWhiteSpace(desc) ? desc : p.ProcessName;
-                                    }
-                                    catch
-                                    {
-                                        appName = p.ProcessName;
-                                    }
+                                    string desc = GetCachedFileDescription(exePath);
+                                    appName = !string.IsNullOrWhiteSpace(desc) ? desc : p.ProcessName;
                                 }
                             }
                             catch { }

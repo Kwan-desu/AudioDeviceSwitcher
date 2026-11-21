@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AudioSwitcher.AudioApi;
@@ -26,15 +28,46 @@ namespace AudioDeviceSwitcher
         private DispatcherQueue _dispatcherQueue = null!;
         private System.Threading.Timer? _pollTimer;
 
+        private static readonly ConcurrentQueue<string> _logQueue = new();
+        private static int _logFlushing = 0;
+
         public static void Log(string message)
+        {
+            _logQueue.Enqueue($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}\r\n");
+            if (Interlocked.Exchange(ref _logFlushing, 1) == 0)
+            {
+                ThreadPool.QueueUserWorkItem(_ => FlushLogQueue());
+            }
+        }
+
+        private static void FlushLogQueue()
         {
             try
             {
-                var dir = AppContext.BaseDirectory;
-                var logFile = System.IO.Path.Combine(dir, "app_debug.log");
-                System.IO.File.AppendAllText(logFile, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}\r\n");
+                var logFile = System.IO.Path.Combine(AppContext.BaseDirectory, "app_debug.log");
+                var sb = new StringBuilder();
+                while (true)
+                {
+                    sb.Clear();
+                    while (_logQueue.TryDequeue(out var line))
+                    {
+                        sb.Append(line);
+                    }
+                    if (sb.Length > 0)
+                    {
+                        try { System.IO.File.AppendAllText(logFile, sb.ToString()); } catch { }
+                    }
+                    Interlocked.Exchange(ref _logFlushing, 0);
+                    if (_logQueue.IsEmpty || Interlocked.Exchange(ref _logFlushing, 1) != 0)
+                    {
+                        break;
+                    }
+                }
             }
-            catch { }
+            catch
+            {
+                Interlocked.Exchange(ref _logFlushing, 0);
+            }
         }
 
         public App()
@@ -88,7 +121,14 @@ namespace AudioDeviceSwitcher
                 Log("Initializing TrayIconManager...");
                 TrayManager = new TrayIconManager(hWnd);
                 TrayManager.EnableScrollVolume = Settings.EnableTrayScrollVolume;
-                TrayManager.QuickSwitchRequested += () => _dispatcherQueue.TryEnqueue(QuickSwitch);
+                TrayManager.QuickSwitchRequested += () => _dispatcherQueue.TryEnqueue(() =>
+                {
+                    if (CurrentMixerWindow?.IsMixerVisible == true)
+                    {
+                        CurrentMixerWindow.HideMixer();
+                    }
+                    QuickSwitch();
+                });
                 TrayManager.OpenMixerRequested += () => _dispatcherQueue.TryEnqueue(ShowMixerWindow);
                 TrayManager.OpenSettingsRequested += () => _dispatcherQueue.TryEnqueue(ShowSettingsWindow);
                 TrayManager.VolumeScrolled += (dir) => _dispatcherQueue.TryEnqueue(() => HandleTrayScrollVolume(dir));
@@ -100,7 +140,10 @@ namespace AudioDeviceSwitcher
                     _dispatcherQueue.TryEnqueue(() =>
                     {
                         UpdateTrayState();
-                        CurrentMixerWindow?.ReloadDevices();
+                        if (CurrentMixerWindow?.IsMixerVisible == true)
+                        {
+                            CurrentMixerWindow.ReloadDevices();
+                        }
                         CurrentSettingsWindow?.ReloadDevices();
                     });
                 };
@@ -145,6 +188,9 @@ namespace AudioDeviceSwitcher
                     appWindow?.Show();
                     CurrentSettingsWindow.Activate();
                 }
+
+                // Pre-warm MixerWindow in the background so opening it from the tray or hotkey is instantaneous
+                _dispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, PrewarmMixerWindow);
 
                 if (openMixer)
                 {
@@ -254,19 +300,45 @@ namespace AudioDeviceSwitcher
             CurrentSettingsWindow.ShowAndActivate();
         }
 
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
-
         private DateTime _lastMixerClosedTime = DateTime.MinValue;
+
+        private void EnsureMixerWindowCreated()
+        {
+            if (CurrentMixerWindow != null) return;
+
+            CurrentMixerWindow = new MixerWindow();
+            CurrentMixerWindow.MixerHidden += () =>
+            {
+                _lastMixerClosedTime = DateTime.UtcNow;
+            };
+            CurrentMixerWindow.Closed += (s, e) =>
+            {
+                CurrentMixerWindow = null;
+                _lastMixerClosedTime = DateTime.UtcNow;
+            };
+        }
+
+        private void PrewarmMixerWindow()
+        {
+            try
+            {
+                if (CurrentMixerWindow != null) return;
+                EnsureMixerWindowCreated();
+                CurrentMixerWindow?.ReloadDevices();
+                Log("[App] MixerWindow pre-warmed.");
+            }
+            catch (Exception ex)
+            {
+                Log($"[App] PrewarmMixerWindow error: {ex.Message}");
+            }
+        }
 
         public void ShowMixerWindow()
         {
             var now = DateTime.UtcNow;
-            if (CurrentMixerWindow != null)
+            if (CurrentMixerWindow?.IsMixerVisible == true)
             {
-                CurrentMixerWindow.Close();
-                CurrentMixerWindow = null;
-                _lastMixerClosedTime = now;
+                CurrentMixerWindow.HideMixer();
                 return;
             }
 
@@ -278,23 +350,13 @@ namespace AudioDeviceSwitcher
 
             try
             {
-                CurrentMixerWindow = new MixerWindow();
-                CurrentMixerWindow.Closed += (s, e) =>
-                {
-                    CurrentMixerWindow = null;
-                    _lastMixerClosedTime = DateTime.UtcNow;
-                };
-                CurrentMixerWindow.Activate();
-                try
-                {
-                    var hWnd = WinRT.Interop.WindowNative.GetWindowHandle(CurrentMixerWindow);
-                    SetForegroundWindow(hWnd);
-                }
-                catch { }
+                EnsureMixerWindowCreated();
+                CurrentMixerWindow!.ShowMixer();
             }
             catch (Exception ex)
             {
                 Log($"[App] ShowMixerWindow error: {ex}");
+                CurrentMixerWindow = null;
             }
         }
 
@@ -335,7 +397,7 @@ namespace AudioDeviceSwitcher
             HotkeyManager?.Dispose();
             AudioManager?.Dispose();
 
-            CurrentMixerWindow?.Close();
+            CurrentMixerWindow?.ForceClose();
             CurrentOsdWindow?.Close();
 
             Environment.Exit(0);

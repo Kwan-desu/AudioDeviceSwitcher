@@ -423,13 +423,16 @@ namespace AudioDeviceSwitcher
 
         private void HandleLeftClick()
         {
+            bool fireQuickSwitch = false;
+            bool fireOpenMixer = false;
+
             lock (_clickLock)
             {
-                int dblTime = Math.Max(250, Math.Min(600, GetDoubleClickTime()));
+                int dblTime = Math.Max(250, Math.Min(500, GetDoubleClickTime()));
                 var now = DateTime.Now;
 
                 // Ignore trailing release from a double-click
-                if ((now - _lastDoubleClickTime).TotalMilliseconds < (dblTime + 200))
+                if ((now - _lastDoubleClickTime).TotalMilliseconds < (dblTime + 120))
                 {
                     App.Log("[TrayIconManager] Left click ignored (trailing release from double-click)");
                     return;
@@ -449,27 +452,23 @@ namespace AudioDeviceSwitcher
                     App.Log($"[TrayIconManager] Double Click detected ({elapsed:F0}ms) -> Quick Switch Device");
                     _lastDoubleClickTime = now;
                     _lastLeftClickTime = DateTime.MinValue;
-                    _singleClickTimer?.Dispose();
-                    _singleClickTimer = null;
-                    QuickSwitchRequested?.Invoke();
+                    fireQuickSwitch = true;
                 }
                 else
                 {
-                    // Single Click: Start timer to open Volume Mixer if no second click follows
+                    // Single Click: Open Volume Mixer immediately with zero delay
                     _lastLeftClickTime = now;
-                    _singleClickTimer?.Dispose();
-                    _singleClickTimer = new System.Threading.Timer(_ =>
-                    {
-                        lock (_clickLock)
-                        {
-                            _lastLeftClickTime = DateTime.MinValue;
-                            _singleClickTimer?.Dispose();
-                            _singleClickTimer = null;
-                        }
-                        App.Log("[TrayIconManager] Single Click confirmed -> Open Volume Mixer");
-                        OpenMixerRequested?.Invoke();
-                    }, null, dblTime + 40, System.Threading.Timeout.Infinite);
+                    fireOpenMixer = true;
                 }
+            }
+
+            if (fireQuickSwitch)
+            {
+                QuickSwitchRequested?.Invoke();
+            }
+            else if (fireOpenMixer)
+            {
+                OpenMixerRequested?.Invoke();
             }
         }
 

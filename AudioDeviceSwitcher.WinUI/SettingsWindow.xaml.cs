@@ -793,6 +793,7 @@ namespace AudioDeviceSwitcher
                 _settings.Theme = theme;
                 _settings.Save();
                 ApplyTheme(theme);
+                App.CurrentApp.CurrentMixerWindow?.ApplyTheme(theme);
             }
         }
 
