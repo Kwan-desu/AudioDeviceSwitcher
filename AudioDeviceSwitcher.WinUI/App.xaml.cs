@@ -342,7 +342,7 @@ namespace AudioDeviceSwitcher
                 return;
             }
 
-            if ((now - _lastMixerClosedTime).TotalMilliseconds < 350)
+            if ((now - _lastMixerClosedTime).TotalMilliseconds < 420)
             {
                 Log("[App] ShowMixerWindow skipped (recently closed/toggled via tray click)");
                 return;

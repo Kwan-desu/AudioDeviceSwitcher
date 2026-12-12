@@ -19,51 +19,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          dotnet-version: '8.0.x'
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: AudioDeviceSwitcher.Rust/package-lock.json
 
-      - name: Setup MSBuild (Visual Studio)
-        uses: microsoft/setup-msbuild@v2
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Restore & Publish WinUI 3 App (win-x64)
-        shell: pwsh
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: AudioDeviceSwitcher.Rust/src-tauri
+
+      - name: Build Frontend
+        working-directory: AudioDeviceSwitcher.Rust
         run: |
-          dotnet restore AudioDeviceSwitcher.WinUI/AudioDeviceSwitcher.WinUI.csproj -r win-x64
-          $publishDir = (Join-Path $PWD "publish\winui") + "\"
-          msbuild AudioDeviceSwitcher.WinUI\AudioDeviceSwitcher.WinUI.csproj `
-            /t:Publish `
-            /p:Configuration=Release `
-            /p:Platform=x64 `
-            /p:RuntimeIdentifier=win-x64 `
-            /p:SelfContained=true `
-            /p:PublishDir="$publishDir"
+          npm ci
+          npm run build
 
-      - name: Package WinUI payload zip
+      - name: Build Rust Release Binary
+        working-directory: AudioDeviceSwitcher.Rust/src-tauri
+        run: cargo build --release
+
+      - name: Prepare Release Artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          if (Test-Path AudioDeviceSwitcherInstaller/payload.zip) {
-            Remove-Item AudioDeviceSwitcherInstaller/payload.zip -Force
-          }
+          $exe = "AudioDeviceSwitcher.Rust/src-tauri/target/release/audio-device-switcher-rust.exe"
+          Copy-Item $exe "artifacts/AudioDeviceSwitcher.exe" -Force
           $tagName = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "win-x64" }
-          $zipName = if ($env:GITHUB_REF_TYPE -eq "tag") { "AudioDeviceSwitcher-WinUI-$tagName-win-x64.zip" } else { "AudioDeviceSwitcher-WinUI-win-x64.zip" }
-          Compress-Archive -Path publish/winui/* -DestinationPath AudioDeviceSwitcherInstaller/payload.zip -CompressionLevel Optimal
-          Copy-Item AudioDeviceSwitcherInstaller/payload.zip "artifacts/$zipName"
-
-      - name: Publish Single-File Portable & Installer EXE (win-x64)
-        shell: pwsh
-        run: |
-          dotnet publish AudioDeviceSwitcherInstaller/AudioDeviceSwitcherInstaller.csproj `
-            -c Release `
-            -r win-x64 `
-            --self-contained true `
-            -p:PublishSingleFile=true `
-            -o publish/installer
-
-          Copy-Item publish/installer/AudioDeviceSwitcherInstaller.exe artifacts/AudioDeviceSwitcherInstaller.exe
-          Copy-Item publish/installer/AudioDeviceSwitcherInstaller.exe artifacts/AudioDeviceSwitcher.exe
+          Compress-Archive -Path "artifacts/AudioDeviceSwitcher.exe" -DestinationPath "artifacts/AudioDeviceSwitcher-$tagName-win-x64.zip" -Force
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -79,7 +67,12 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag artifacts/* `
-            --title "Audio Device Switcher $tag" `
-            --generate-notes `
-            --latest
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag artifacts/* --clobber
+          } else {
+            gh release create $tag artifacts/* `
+              --title "AudioSwitch $tag" `
+              --generate-notes `
+              --latest
+          }

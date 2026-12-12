@@ -379,9 +379,12 @@ namespace AudioDeviceSwitcher
                         break;
 
                     case NIN_SELECT:
+                        // Mouse clicks already dispatch WM_LBUTTONUP in NOTIFYICON_VERSION_4
+                        break;
+
                     case NIN_KEYSELECT:
                         // Keyboard tray activation (Enter/Space on tray icon)
-                        HandleLeftClick();
+                        OpenMixerRequested?.Invoke();
                         break;
 
                     case WM_MBUTTONUP:
@@ -420,55 +423,68 @@ namespace AudioDeviceSwitcher
 
         private readonly object _clickLock = new object();
         private DateTime _lastDoubleClickTime = DateTime.MinValue;
+        private bool _suppressNextLeftButtonUp = false;
 
         private void HandleLeftClick()
         {
             bool fireQuickSwitch = false;
-            bool fireOpenMixer = false;
 
             lock (_clickLock)
             {
                 int dblTime = Math.Max(250, Math.Min(500, GetDoubleClickTime()));
                 var now = DateTime.Now;
 
-                // Ignore trailing release from a double-click
-                if ((now - _lastDoubleClickTime).TotalMilliseconds < (dblTime + 120))
+                // Ignore the single trailing WM_LBUTTONUP that follows WM_LBUTTONDBLCLK
+                if (_suppressNextLeftButtonUp)
                 {
-                    App.Log("[TrayIconManager] Left click ignored (trailing release from double-click)");
-                    return;
+                    _suppressNextLeftButtonUp = false;
+                    if ((now - _lastDoubleClickTime).TotalMilliseconds < 600)
+                    {
+                        App.Log("[TrayIconManager] Left click ignored (trailing release from double-click)");
+                        return;
+                    }
                 }
 
                 var elapsed = (now - _lastLeftClickTime).TotalMilliseconds;
 
-                // Ignore duplicate shell messages dispatched within 60ms of the same physical click
-                if (elapsed < 60)
+                // Ignore duplicate shell messages dispatched within 40ms of the same physical click
+                if (elapsed < 40)
                 {
                     return;
                 }
 
                 if (elapsed <= dblTime)
                 {
-                    // Double Click: Quick switch playback device!
+                    // Fallback double-click detection if WM_LBUTTONDBLCLK was not delivered
                     App.Log($"[TrayIconManager] Double Click detected ({elapsed:F0}ms) -> Quick Switch Device");
+                    _singleClickTimer?.Dispose();
+                    _singleClickTimer = null;
                     _lastDoubleClickTime = now;
                     _lastLeftClickTime = DateTime.MinValue;
                     fireQuickSwitch = true;
                 }
                 else
                 {
-                    // Single Click: Open Volume Mixer immediately with zero delay
+                    // Short wait (230ms) so double-clicks complete without flashing/focusing the mixer
                     _lastLeftClickTime = now;
-                    fireOpenMixer = true;
+                    _singleClickTimer?.Dispose();
+                    int singleClickDelay = Math.Min(230, dblTime);
+                    _singleClickTimer = new System.Threading.Timer(_ =>
+                    {
+                        lock (_clickLock)
+                        {
+                            if (_singleClickTimer == null) return;
+                            _singleClickTimer.Dispose();
+                            _singleClickTimer = null;
+                        }
+                        OpenMixerRequested?.Invoke();
+                    }, null, singleClickDelay, System.Threading.Timeout.Infinite);
                 }
             }
 
             if (fireQuickSwitch)
             {
                 QuickSwitchRequested?.Invoke();
-            }
-            else if (fireOpenMixer)
-            {
-                OpenMixerRequested?.Invoke();
             }
         }
 
@@ -478,11 +494,12 @@ namespace AudioDeviceSwitcher
             {
                 App.Log("[TrayIconManager] WM_LBUTTONDBLCLK received -> Quick Switch Device");
                 _lastDoubleClickTime = DateTime.Now;
+                _suppressNextLeftButtonUp = true;
                 _singleClickTimer?.Dispose();
                 _singleClickTimer = null;
                 _lastLeftClickTime = DateTime.MinValue;
-                QuickSwitchRequested?.Invoke();
             }
+            QuickSwitchRequested?.Invoke();
         }
 
         private void ApplyMenuTheme()

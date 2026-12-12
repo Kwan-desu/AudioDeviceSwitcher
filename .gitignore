@@ -318,6 +318,12 @@ node_modules/
 **/*.HTMLClient/GeneratedArtifacts
 **/*.DesktopClient/GeneratedArtifacts
 **/*.DesktopClient/ModelManifest.xml
+
+# Rust / Tauri / Vite build artifacts
+AudioDeviceSwitcher.Rust/dist/
+AudioDeviceSwitcher.Rust/src-tauri/target/
+AudioDeviceSwitcher.Rust/src-tauri/gen/
+
 **/*.Server/GeneratedArtifacts
 **/*.Server/ModelManifest.xml
 _Pvt_Extensions
